@@ -1,0 +1,113 @@
+---
+title: 'Xen Orchestra''s empty-object login bypass: what to check'
+description: 'A crafted cookie logs attackers into Xen Orchestra as an existing token owner. How the bug works, what to check on your hosts, and the lesson for your own code.'
+date: '2026-11-23'
+tags: ['web-security', 'cloud', 'appsec']
+draft: false
+---
+
+Some authentication bypasses need a chain of clever steps. This one needs a cookie containing two curly braces.
+
+On 10 November, Vates published [VSA-2026-062](https://docs.vates.tech/security-advisories/advisories/2026/vates-sa-2026-062/), a critical authentication bypass in Xen Orchestra, the web management console for XCP-ng and Xen virtualization. Vates says plainly: "This vulnerability is actively exploited by a threat actor." A second issue in the same advisory batch, [VSA-2026-063](https://docs.vates.tech/security-advisories/advisories/2026/vates-sa-2026-063/), was used alongside it and had no fix at the time of writing.
+
+If you run virtualization, this is a patch-and-hunt job today. If you write web code, the root cause is worth ten minutes of your attention, because it is a type bug that hides in plenty of login code.
+
+## What the advisory says
+
+Per Vates, the REST API reads an `authenticationToken` cookie. A value of `j:%7B%7D` is parsed into an empty object, `{}`. The REST authentication code passes that object to the token provider without requiring a string. The token collection then treats `{}` as an unfiltered lookup and returns its first token. If that token is unexpired, the provider authenticates the request as the token's owner.
+
+In short: the attacker never supplies a valid token. They supply something that matches every token, and the server picks one for them.
+
+The result, in Vates' words, is that "an adversary can bypass authentication and perform actions with 'Admin' privilege." The advisory adds that a compromised Xen Orchestra "can lead to arbitrary code execution on managed pools and a full XCP-ng node takeover as root". Vates credits Filip Magic and Christoffer Olsen of TDC NET Security with the report.
+
+[BleepingComputer's coverage](https://www.bleepingcomputer.com/news/security/critical-xen-orchestra-auth-bypass-flaw-exploited-to-hijack-vm-servers/) and [SecurityWeek's](https://www.securityweek.com/critical-xen-orchestra-flaws-exploited-in-attacks/) both repeat the exploitation claim. Both rely on Vates for it, as far as I can tell, and no CVE had been assigned at the time they published.
+
+## Which versions are affected
+
+Vates lists Xen Orchestra "before 6.9.2 (stable) and 6.10.1 (latest)", plus the Xen Orchestra Appliance. The fixed server packages are `xo-server` 5.211.2 on the stable channel and 5.213.1 on the latest channel. Installs from source should update to the latest master.
+
+BleepingComputer's first report named 6.9.1 and 6.10.0 as the affected builds. I'd go with the Vates page, which is the primary source and says 6.9.2 and 6.10.1 are the fixed releases. Check your own version against the advisory rather than a news summary.
+
+## The second bug is still the open one
+
+VSA-2026-063 is rated Important, not Critical, and its [status page](https://docs.vates.tech/security-advisories/advisories/2026/vates-sa-2026-063/) said "In progress" on 10 November. Xen Orchestra forwards a VM import to the hypervisor API as the pool admin without inspecting the import's metadata. A user with `vm.import`, `sr/import:vm`, `network/action:create` or `network/action:update` can import a VM with crafted keys and compromise a host. Vates says the same threat actor abused this path with admin privileges.
+
+I have not seen a fix announced after 10 November, so I'd re-read the advisory before assuming it is closed. Until it is, Vates' only mitigation is to disable every user holding those permissions, so that VM import is limited to admins. I won't describe the crafted keys here. That one is unpatched, and the mitigation is what you need.
+
+## How to check your own estate
+
+Vates is explicit that exploitation of 062 "does not log" the unauthenticated access, so the lack of a log line proves nothing. The advisory points to indicators instead. These come from the Vates page:
+
+- **On the network.** Requests carrying `authenticationToken=j:%7B%7D` or `authenticationToken=j:{}`. Reverse proxy logs may have them. Otherwise you need packet capture.
+- **On XCP-ng hosts.** VMs with `hvm_serial: file`, and traces of it in the hypervisor log:
+
+```bash
+xe vm-list params=name-label,platform | grep -B1 'hvm_serial: file'
+zgrep -- '-serial file:' /var/log/xensource.log*
+```
+
+- **On the filesystem.** Cron files and hidden files the campaign left behind:
+
+```bash
+ls -la /etc/ld.so.preload /.ustar* /etc/cron.d/zz-ustar*
+```
+
+- **A running VM named `pivot2`.**
+
+The advisory also lists the source addresses seen in the campaign, starting with `91.211.251.112:8001`, and a Tor address. Take the full list from the [advisory](https://docs.vates.tech/security-advisories/advisories/2026/vates-sa-2026-062/), and remember that it covers only the campaign Vates has seen so far.
+
+One more thing worth searching for is the follow-up step. According to Vates, attackers read reusable login token IDs from `/rest/v0/users/me/authentication_tokens`. Requests to that path from addresses you do not recognize deserve a look.
+
+## If you find something
+
+Vates is blunt: "a full reinstallation is recommended as cleanup alone cannot guarantee the removal of all backdoors." That matches how I would treat a management plane that had root on hypervisors.
+
+The advisory also lists what to rotate: proxy secrets, backup remotes (NFS, S3, Azure, SMB), the root account, the pool secret, user accounts, OTP secrets and mail server passwords. Backups deserve extra thought, because a console that holds backup credentials hands over your recovery path too.
+
+## What to do even if you find nothing
+
+1. **Patch to 6.9.2 or 6.10.1.** There is no workaround that replaces this.
+2. **Take the console off the internet.** Vates recommends a dedicated management network. A hypervisor manager is not a public web app, and I'd treat any internet-facing one as a standing incident.
+3. **Add a proxy rule as a stopgap only.** Vates suggests matching the two cookie patterns in a WAF or reverse proxy, and warns the regex can be bypassed with other formats. It buys time. It does not fix the bug.
+4. **Restrict VM import.** Do the 063 mitigation now, since there is no patch to wait for.
+
+## The lesson for your own code
+
+This is the part I'd carry over. Look at the shape of the bug, using a sketch that is mine and not Vates' code:
+
+```js
+// Vulnerable shape: the parsed cookie is assumed to be a string.
+const token = req.cookies.authenticationToken
+const found = await tokens.findOne({ id: token }) // an empty object matches anything
+
+// Safer shape: reject anything that is not a non-empty string.
+if (typeof token !== 'string' || token.length === 0) {
+  return res.status(401).end()
+}
+```
+
+Request parsers convert text into richer types. Query strings can become arrays, JSON bodies can become objects, and some cookie parsers decode a `j:` prefix as JSON. If a lookup function accepts "whatever the parser gave me", an empty object or an array can turn an exact match into a match-all.
+
+Three habits I'd adopt:
+
+- **Check the type at the boundary.** Credentials are strings. Verify that before they reach the database layer, and use a schema validator if you have one.
+- **Fail closed on empty filters.** A query helper that returns the first row when given no criteria is a trap. Make an empty filter an error.
+- **Test with hostile shapes, not only hostile values.** Against a staging copy of your own service, try a credential that is an empty object, an array and a null:
+
+```bash
+for v in 'j:{}' 'j:[]' 'j:null'; do
+  curl -s -o /dev/null -w "$v -> %{http_code}\n" \
+    https://staging.example.internal/api/me \
+    -H "Cookie: session=$v"
+done
+```
+
+Anything other than 401 for those is a finding. Put the same three requests into your integration tests.
+
+## What I would not over-read
+
+Vates says the campaign is real and that 062 and 063 were used together. I have not seen a public count of compromised instances, and neither have the news write-ups I read, so I won't guess one. The advisory also still had no CVE or CVSS 4.0 score when I read it, so scanners keyed on CVE identifiers may not flag this yet. Track it by the Vates identifier.
+
+The practical order is simple. Patch 062, limit VM import for 063, take the console off any public network, then hunt on the hosts with the indicators above, because the logs will not tell you.
+
+If you want a second pair of eyes on a management plane or an authentication flow, [get in touch](/contact).
