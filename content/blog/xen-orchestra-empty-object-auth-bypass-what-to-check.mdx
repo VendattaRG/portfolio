@@ -36,7 +36,7 @@ I have not seen a fix announced after 10 November, so I'd re-read the advisory b
 
 ## How to check your own estate
 
-Vates is explicit that exploitation of 062 "does not log" the unauthenticated access, so the lack of a log line proves nothing. The advisory points to indicators instead. These come from the Vates page:
+Vates is explicit that after a successful exploitation of 062 "there is no log to detect unauthenticated access", so the lack of a log line proves nothing. The advisory points to indicators instead. These come from the Vates page:
 
 - **On the network.** Requests carrying `authenticationToken=j:%7B%7D` or `authenticationToken=j:{}`. Reverse proxy logs may have them. Otherwise you need packet capture.
 - **On XCP-ng hosts.** VMs with `hvm_serial: file`, and traces of it in the hypervisor log:
