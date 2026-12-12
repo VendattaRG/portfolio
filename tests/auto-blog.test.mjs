@@ -37,6 +37,14 @@ describe('isDue', () => {
     expect(isDue(['2026-11-13'], '2026-11-13')).toBe(false)
   })
 
+  it('allows a post beyond the weekly two while posts are owed', () => {
+    expect(isDue(['2026-11-09', '2026-11-11'], '2026-11-13', 1)).toBe(true)
+  })
+
+  it('still posts at most once a day while posts are owed', () => {
+    expect(isDue(['2026-11-13'], '2026-11-13', 3)).toBe(false)
+  })
+
   it('treats Sunday as the end of the week, not the start', () => {
     expect(isDue(['2026-11-09', '2026-11-10'], '2026-11-15')).toBe(false)
     expect(isDue(['2026-11-09', '2026-11-10'], '2026-11-16')).toBe(true)

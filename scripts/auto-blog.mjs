@@ -13,6 +13,9 @@ const ROOT = path.resolve(path.dirname(SELF), '..')
 const BLOG = path.join(ROOT, 'content', 'blog')
 const STATE = path.join(ROOT, '.auto-blog')
 const LOG = path.join(STATE, 'log.txt')
+// posts missed during an outage; each one allows a post beyond the weekly two (still one a day)
+const OWED = path.join(STATE, 'owed')
+const owed = () => (fs.existsSync(OWED) && Number(fs.readFileSync(OWED, 'utf8'))) || 0
 
 const sh = { cwd: ROOT, encoding: 'utf8', windowsHide: true }
 const git = (...args) => execFileSync('git', args, sh).trim()
@@ -22,11 +25,11 @@ const log = (msg) => {
   fs.appendFileSync(LOG, `${new Date().toISOString()} ${msg}\n`)
 }
 
-/** Due when no post is dated today and fewer than two are dated this week (Mon–Sun). */
-export function isDue(dates, today) {
+/** Due when no post is dated today and either fewer than two are dated this week (Mon–Sun) or posts are owed. */
+export function isDue(dates, today, owed = 0) {
   const t = new Date(`${today}T00:00:00Z`)
   const monday = new Date(t.getTime() - ((t.getUTCDay() + 6) % 7) * 864e5).toISOString().slice(0, 10)
-  return !dates.includes(today) && dates.filter((d) => d >= monday).length < 2
+  return !dates.includes(today) && (dates.filter((d) => d >= monday).length < 2 || owed > 0)
 }
 
 function postDates() {
@@ -46,7 +49,7 @@ export function lastFailure(logText) {
 
 /** Starts a background run when a post is due; returns a message for the user if it did. */
 function check() {
-  if (!isDue(postDates(), today())) return
+  if (!isDue(postDates(), today(), owed())) return
   // never commit or push on top of work in progress
   if (git('branch', '--show-current') !== 'main' || git('status', '--porcelain'))
     return log('post due, waiting: repo is not on a clean main branch')
@@ -71,7 +74,8 @@ function run() {
   const date = today()
   log('run started')
   git('pull', '--ff-only')
-  if (!isDue(postDates(), date)) return log('not due after pull, stopping')
+  const dates = postDates()
+  if (!isDue(dates, date, owed())) return log('not due after pull, stopping')
   if (git('rev-list', '--count', 'origin/main..HEAD') !== '0')
     throw new Error('main has unpushed commits; not publishing on top of them')
 
@@ -108,6 +112,8 @@ function run() {
     throw new Error('other commits landed on main during the run; post committed but not pushed')
   git('push', 'origin', 'main')
   log(`published ${file}`)
+  // the week's two were already out, so this post paid off one owed post
+  if (!isDue(dates, date)) fs.writeFileSync(OWED, String(owed() - 1))
 }
 
 if (path.resolve(process.argv[1] ?? '') === SELF) {
