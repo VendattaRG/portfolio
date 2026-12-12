@@ -1,0 +1,121 @@
+---
+title: 'DNS rebinding: how a web page reaches your local MCP server'
+description: 'Most MCP servers bind to 127.0.0.1 and treat that as a boundary. DNS rebinding breaks it. How the attack works and how to test your own server.'
+date: '2026-12-12'
+tags: ['ai-security', 'agents', 'web-security']
+draft: false
+---
+
+Your MCP server listens on `127.0.0.1`. No firewall rule needed, nothing exposed, nothing to worry about. That is the assumption in a very large number of MCP servers running on developer laptops right now, and it is wrong in a way that has been quietly piling up CVEs all year.
+
+The attack is DNS rebinding. It is old, it is well understood, and in a recent audit of MCP servers it came up more often than anything else.
+
+## The number that made me write this
+
+Pluto Security spent the year auditing MCP servers. According to [a summary of its Dark Reading interview](https://mindpattern.ai/s/2026-12-09-local-mcp-servers-keep-answering-strangers) on 8 December, ahead of a Black Hat Europe session that week, the audit found more than 100 vulnerabilities in widely used MCP servers, of which 53 are public and 39 have CVEs. DNS rebinding was the most common flaw, and more than half the servers the team checked were open to it. Pluto's CTO Gil Maman is paraphrased there as saying some frameworks shipped the problem by design, so everyone building on them inherited it.
+
+I am working from that summary rather than the Dark Reading original, so treat those four numbers as one vendor's figures reaching me second-hand. Pluto's own research framework, [MCP Binder](https://github.com/plutosecurity/mcp_binder), makes a narrower claim I can quote directly: it came out of research that identified "more than 50 DNS-rebinding vulnerabilities across well-known MCP servers."
+
+Either way, the shape holds. This is not a bug in one server. It is a default.
+
+## Why loopback is not a boundary
+
+[MCP Binder's README](https://github.com/plutosecurity/mcp_binder) states the root cause in two sentences: "Local MCP servers often bind to loopback and assume that `127.0.0.1` is a trust boundary. That assumption fails when a server accepts traffic for a hostname that can later resolve to a local service."
+
+The mechanics, as Pluto lays them out in its [CircleCI write-up](https://pluto.security/blog/vicious-circle-owning-circlecis-mcp-server-with-a-filename-and-a-dns-record/) from 29 July:
+
+1. A developer opens a page on an attacker-controlled domain. DNS answers with the attacker's real server, with the record's lifetime set to one second.
+2. The page's JavaScript calls back to its own origin. The one-second record has expired, so the attacker's DNS now answers `127.0.0.1`.
+3. The hostname has not changed, so the browser's same-origin policy allows the request. The connection opens against the developer's own machine.
+4. The MCP server checks neither `Host` nor `Origin`, so it answers.
+
+The pivot is in step 3, and Pluto names it exactly: "What the same-origin policy actually keys on is the _hostname_, not the IP behind it."
+
+Note what the attacker never needs. No credential, no prompt injection, no model in the loop. As Pluto puts it: "The browser never received the token. It never needed to. It only had to ask."
+
+## What the attacker gets
+
+MCP makes this old browser attack worse than usual, because the thing answering on loopback holds credentials and exposes a tool catalogue.
+
+Three advisories, each credited at least in part to Pluto researchers, show the range:
+
+- **CircleCI's MCP server** ([GHSA-jwj7-74jh-p5c4](https://github.com/CircleCI-Public/mcp-server-circleci/security/advisories/GHSA-jwj7-74jh-p5c4), CVE-2026-95855). The advisory says the server "did not validate the Host/Origin headers on incoming requests", letting a page invoke tools with the server-held personal access token "without the user's knowledge or consent" — including pipeline execution, workflow reruns and rollbacks. Its [CVE record](https://cveawg.mitre.org/api/cve/CVE-2026-95855) was published on 9 December 2026 at 9.0 Critical on CVSS 4.0; GitLab's database [rates it 8.3 High](https://advisories.gitlab.com/npm/@circleci/mcp-server-circleci/CVE-2026-95855/) on CVSS 3.1. Fixed in 0.17.0.
+- **GitLab's community MCP server** ([GHSA-vmp7-252j-cwp7](https://github.com/zereight/gitlab-mcp/security/advisories/GHSA-vmp7-252j-cwp7), CVE-2026-61568), rated Critical at CVSS 9.6. The transport "does not set `enableDnsRebindingProtection`, `allowedHosts`, or `allowedOrigins`" — the SDK had the defence, nobody switched it on. Fixed in 2.1.30.
+- **DBHub** ([GHSA-fm8p-53ww-hf6w](https://github.com/bytebase/dbhub/security/advisories/GHSA-fm8p-53ww-hf6w), CVE-2026-61742). The advisory recommends a High rating; the [CVE record](https://cveawg.mitre.org/api/cve/CVE-2026-61742) scores it 9.3 Critical. The subtle variant: the Origin check "verifies equality, not membership in an explicit allowed-host or allowed-origin policy", and under rebinding "both `Origin` and `Host` can contain the attacker-controlled hostname", so it passes. Worse, the server reflects the attacker's origin back in `Access-Control-Allow-Origin`, so the page can read the responses. The proof of concept ran `execute_sql`. Fixed in 0.22.5.
+
+So the bug has three shapes: no check at all, a check the SDK offered but nobody enabled, and a check that compares one string instead of consulting an allowlist. The third would survive most code reviews.
+
+## The spec is not silent
+
+None of this is a protocol gap. Revision 2026-07-28's [Streamable HTTP binding](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) is explicit:
+
+- "Servers **MUST** validate the `Origin` header on all incoming connections to prevent DNS rebinding attacks."
+- "If the `Origin` header is present and invalid, servers **MUST** respond with HTTP 403 Forbidden."
+- "When running locally, servers **SHOULD** bind only to localhost (127.0.0.1) rather than all network interfaces (0.0.0.0)."
+
+And the reason, in the spec's own words: "Without these protections, attackers could use DNS rebinding to interact with local MCP servers from remote websites."
+
+The [security best practices](https://modelcontextprotocol.io/specification/2026-07-28/basic/security_best_practices) page goes further for local servers. Developers "**SHOULD** implement measures to prevent unauthorized usage from malicious processes", and the list is short: "Use the `stdio` transport to limit access to just the MCP client", "Require an authorization token", or "Use unix domain sockets or other Interprocess Communication (IPC) mechanisms with restricted access".
+
+That is the fix, written down, before most of these servers were published.
+
+## Testing your own
+
+Run these against your own server, substituting its port.
+
+```bash
+# What is actually listening, and on which interface?
+ss -ltnp | grep -E '127\.0\.0\.1|0\.0\.0\.0'
+```
+
+```bash
+# A foreign Origin must come back 403. Anything else is a finding.
+curl -s -o /dev/null -w 'origin -> %{http_code}\n' \
+  -X POST http://127.0.0.1:8085/mcp \
+  -H 'Origin: https://not-your-client.example' \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+
+# A forged Host is what rebinding actually sends. Also expect a rejection.
+curl -s -o /dev/null -w 'host   -> %{http_code}\n' \
+  -X POST http://127.0.0.1:8085/mcp \
+  -H 'Host: rebind.not-your-client.example' \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+```
+
+Then check whether the page could read what comes back:
+
+```bash
+# An echoed attacker origin turns a blind request into a readable one.
+curl -si -X POST http://127.0.0.1:8085/mcp \
+  -H 'Origin: https://not-your-client.example' \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  | grep -i 'access-control-allow-origin'
+```
+
+One trap when reading the results: a missing `Origin` is legitimately allowed, because non-browser clients do not send one. CircleCI's fix permits an absent `Origin` and rejects a present-but-foreign one. So test with the header set to something hostile, not with it removed.
+
+## What I would change
+
+- **Use `stdio` unless you need HTTP.** It is the spec's first recommendation and it removes the entire attack class. Most local servers do not need a port.
+- **Allowlist, do not compare.** DBHub's bug is what equality checks look like under rebinding. Declare the hosts and origins you accept and reject everything else.
+- **Turn on what your SDK already has.** The GitLab case was a flag nobody set. Grep your code for `enableDnsRebindingProtection`, `allowedHosts` and `allowedOrigins` and see whether they appear at all.
+- **Require a token even on loopback.** Local is not authenticated, which is the whole point above.
+- **Never reflect `Origin`.** Echoing it into `Access-Control-Allow-Origin` upgrades a blind write into a readable read.
+- **Inventory by credential, not by server.** Ask what each local server's token can do; that is the real blast radius.
+
+Add the `Origin` and `Host` requests above to the integration tests of anything you ship with an HTTP transport. They are a cheap regression test for a bug that keeps coming back.
+
+## What I would not over-read
+
+The headline figures come from one vendor, via an article I could not open, so I would treat them as directional. Pluto's own [fleet data](https://pluto.security/blog/the-mcp-debrief/) — a median of 288 MCP servers per organisation, 57% of MCP endpoints running a local process — comes from four customer environments, a small base for a median.
+
+The attack is also not trivially remote: the CircleCI CVSS vector and Pluto's own reasoning both note it needs cooperative DNS timing and a victim who opens a page. And stdio deployments are not affected by this vector at all, as DBHub's advisory says directly.
+
+None of that changes the action. If something on your machine binds a port for an assistant to talk to, check its `Host` and `Origin` handling today. Pluto's blunter version is the line I would put on the wall: "Stop treating localhost as a boundary."
+
+If you want a second pair of eyes on an MCP deployment or an agent's tool surface, [get in touch](/contact).
