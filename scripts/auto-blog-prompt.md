@@ -46,4 +46,5 @@ The body:
 ## 4. Rules
 
 - Create only that one file. Do not edit, create or delete anything else. Do not run git or any other commands.
+- Before you finish, re-read the post against every rule above and fix what breaks one with the Edit tool. Check that each quotation is copied word for word from a source you read; if it is not, paraphrase it without quotation marks.
 - When done, reply with the file path and one sentence on why you chose the topic.

@@ -38,8 +38,14 @@ function postDates() {
     .map((d) => (d.date instanceof Date ? d.date.toISOString().slice(0, 10) : String(d.date)))
 }
 
+/** The newest run outcome in the log, if it was a failure: the first line of its error. */
+export function lastFailure(logText) {
+  const outcome = logText.split('\n').findLast((l) => /^\d{4}-\d\d-\d\dT\S+ (published|FAILED)/.test(l))
+  return outcome?.split(' FAILED: ')[1] ?? null
+}
+
+/** Starts a background run when a post is due; returns a message for the user if it did. */
 function check() {
-  if (process.env.AUTO_BLOG_CHILD) return // the background Claude run fires this hook too
   if (!isDue(postDates(), today())) return
   // never commit or push on top of work in progress
   if (git('branch', '--show-current') !== 'main' || git('status', '--porcelain'))
@@ -58,7 +64,7 @@ function check() {
     windowsHide: true,
     env: { ...process.env, AUTO_BLOG_CHILD: '1' },
   }).unref()
-  console.log(JSON.stringify({ systemMessage: `Auto-blog: a post is due, writing it in the background. Log: ${LOG}` }))
+  return `Auto-blog: a post is due, writing it in the background. Log: ${LOG}`
 }
 
 function run() {
@@ -70,7 +76,7 @@ function run() {
     throw new Error('main has unpushed commits; not publishing on top of them')
 
   const prompt = fs.readFileSync(path.join(ROOT, 'scripts', 'auto-blog-prompt.md'), 'utf8').replaceAll('{{TODAY}}', date)
-  const tools = 'WebSearch,WebFetch,Read,Glob,Grep,Write' // no Bash: this script does all git and npm work
+  const tools = 'WebSearch,WebFetch,Read,Glob,Grep,Write,Edit' // no Bash: this script does all git and npm work
   const r = spawnSync('claude', ['-p', '--allowedTools', tools, '--disable-slash-commands'], {
     ...sh,
     input: prompt,
@@ -106,7 +112,13 @@ function run() {
 
 if (path.resolve(process.argv[1] ?? '') === SELF) {
   try {
-    process.argv.includes('--run') ? run() : check()
+    if (process.argv.includes('--run')) run()
+    else if (!process.env.AUTO_BLOG_CHILD) {
+      // the background Claude run fires this hook too; only real launches check and report
+      const failed = lastFailure(fs.existsSync(LOG) ? fs.readFileSync(LOG, 'utf8') : '')
+      const msg = [failed && `Auto-blog's last run failed, so posts are paused: ${failed}. See ${LOG}`, check()]
+      if (msg.some(Boolean)) console.log(JSON.stringify({ systemMessage: msg.filter(Boolean).join('\n') }))
+    }
   } catch (e) {
     log(`FAILED: ${e.message}`)
   }
