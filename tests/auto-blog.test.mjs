@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isDue, lastFailure } from '../scripts/auto-blog.mjs'
+import { isDue, lastFailure, nextPostDate } from '../scripts/auto-blog.mjs'
 
 describe('lastFailure', () => {
   const ok = '2026-11-17T21:00:16.130Z published content/blog/x.mdx'
@@ -37,16 +37,28 @@ describe('isDue', () => {
     expect(isDue(['2026-11-13'], '2026-11-13')).toBe(false)
   })
 
-  it('allows a post beyond the weekly two while posts are owed', () => {
-    expect(isDue(['2026-11-09', '2026-11-11'], '2026-11-13', 1)).toBe(true)
-  })
-
-  it('still posts at most once a day while posts are owed', () => {
-    expect(isDue(['2026-11-13'], '2026-11-13', 3)).toBe(false)
-  })
-
   it('treats Sunday as the end of the week, not the start', () => {
     expect(isDue(['2026-11-09', '2026-11-10'], '2026-11-15')).toBe(false)
     expect(isDue(['2026-11-09', '2026-11-10'], '2026-11-16')).toBe(true)
+  })
+})
+
+describe('nextPostDate', () => {
+  const owed = ['2026-12-05', '2026-11-26']
+
+  it("dates the week's own posts today, before any missed post", () => {
+    expect(nextPostDate(['2026-11-23'], '2026-12-12', owed)).toBe('2026-12-12')
+  })
+
+  it('once the week has its two, dates the post on the oldest missed day', () => {
+    expect(nextPostDate(['2026-12-07', '2026-12-08'], '2026-12-12', owed)).toBe('2026-11-26')
+  })
+
+  it('skips a missed day that already has a post', () => {
+    expect(nextPostDate(['2026-11-26', '2026-12-07', '2026-12-08'], '2026-12-12', owed)).toBe('2026-12-05')
+  })
+
+  it('has nothing to post when the week is full and nothing is owed', () => {
+    expect(nextPostDate(['2026-12-07', '2026-12-08'], '2026-12-12')).toBeNull()
   })
 })

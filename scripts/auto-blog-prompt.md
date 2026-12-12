@@ -1,4 +1,4 @@
-You are writing one new post for the blog in this repository. You are running unattended: no human will read the post before it goes live, and nobody can answer questions, so do not ask any. Today is {{TODAY}}.
+You are writing one new post for the blog in this repository. You are running unattended: no human will read the post before it goes live, and nobody can answer questions, so do not ask any. The post is dated {{DATE}}. Write it as if today were {{DATE}}: if that date is in the past, pick a topic from that time, use sources published on or before it, and leave out anything that happened after it.
 
 ## 1. Learn the blog
 
@@ -6,7 +6,7 @@ Read every file in `content/blog/`. Note the voice, the structure, the frontmatt
 
 ## 2. Pick a topic
 
-Use WebSearch to find what is being discussed most in the last 14 days in these fields:
+Use WebSearch to find what is being discussed most in the 14 days up to {{DATE}} in these fields:
 
 - AI security: prompt injection, attacks on models and agents, LLM app security
 - AI agents: agent design, tool use, MCP, LangGraph and similar frameworks
@@ -25,7 +25,7 @@ The slug is the title's key words, lowercase, joined by hyphens. The file must s
 ---
 title: '<title, under 70 characters>'
 description: '<one plain sentence, 50 to 160 characters>'
-date: '{{TODAY}}'
+date: '{{DATE}}'
 tags: ['<tag>', '<tag>']
 draft: false
 ---

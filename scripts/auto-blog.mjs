@@ -13,9 +13,10 @@ const ROOT = path.resolve(path.dirname(SELF), '..')
 const BLOG = path.join(ROOT, 'content', 'blog')
 const STATE = path.join(ROOT, '.auto-blog')
 const LOG = path.join(STATE, 'log.txt')
-// posts missed during an outage; each one allows a post beyond the weekly two (still one a day)
+// dates of posts missed during an outage; each is written later but dated on the day it was missed
 const OWED = path.join(STATE, 'owed')
-const owed = () => (fs.existsSync(OWED) && Number(fs.readFileSync(OWED, 'utf8'))) || 0
+const owedDates = () => (fs.existsSync(OWED) && fs.readFileSync(OWED, 'utf8').match(/\d{4}-\d\d-\d\d/g)) || []
+const dateOf = (data) => (data.date instanceof Date ? data.date.toISOString().slice(0, 10) : String(data.date))
 
 const sh = { cwd: ROOT, encoding: 'utf8', windowsHide: true }
 const git = (...args) => execFileSync('git', args, sh).trim()
@@ -25,11 +26,17 @@ const log = (msg) => {
   fs.appendFileSync(LOG, `${new Date().toISOString()} ${msg}\n`)
 }
 
-/** Due when no post is dated today and either fewer than two are dated this week (Mon–Sun) or posts are owed. */
-export function isDue(dates, today, owed = 0) {
+/** Due when no post is dated today and fewer than two are dated this week (Mon–Sun). */
+export function isDue(dates, today) {
   const t = new Date(`${today}T00:00:00Z`)
   const monday = new Date(t.getTime() - ((t.getUTCDay() + 6) % 7) * 864e5).toISOString().slice(0, 10)
-  return !dates.includes(today) && (dates.filter((d) => d >= monday).length < 2 || owed > 0)
+  return !dates.includes(today) && dates.filter((d) => d >= monday).length < 2
+}
+
+/** The date the next post carries: today while this week's two are due, else the oldest missed date not yet posted. */
+export function nextPostDate(dates, today, owed = []) {
+  if (isDue(dates, today)) return today
+  return owed.filter((d) => !dates.includes(d)).sort()[0] ?? null
 }
 
 function postDates() {
@@ -38,7 +45,7 @@ function postDates() {
     .filter((f) => f.endsWith('.mdx'))
     .map((f) => matter(fs.readFileSync(path.join(BLOG, f), 'utf8')).data)
     .filter((d) => d.draft !== true)
-    .map((d) => (d.date instanceof Date ? d.date.toISOString().slice(0, 10) : String(d.date)))
+    .map(dateOf)
 }
 
 /** The newest run outcome in the log, if it was a failure: the first line of its error. */
@@ -49,7 +56,7 @@ export function lastFailure(logText) {
 
 /** Starts a background run when a post is due; returns a message for the user if it did. */
 function check() {
-  if (!isDue(postDates(), today(), owed())) return
+  if (!nextPostDate(postDates(), today(), owedDates())) return
   // never commit or push on top of work in progress
   if (git('branch', '--show-current') !== 'main' || git('status', '--porcelain'))
     return log('post due, waiting: repo is not on a clean main branch')
@@ -71,15 +78,16 @@ function check() {
 }
 
 function run() {
-  const date = today()
+  const now = today()
   log('run started')
   git('pull', '--ff-only')
-  const dates = postDates()
-  if (!isDue(dates, date, owed())) return log('not due after pull, stopping')
+  const date = nextPostDate(postDates(), now, owedDates())
+  if (!date) return log('not due after pull, stopping')
   if (git('rev-list', '--count', 'origin/main..HEAD') !== '0')
     throw new Error('main has unpushed commits; not publishing on top of them')
+  log(date === now ? 'writing a post dated today' : `writing a missed post dated ${date}`)
 
-  const prompt = fs.readFileSync(path.join(ROOT, 'scripts', 'auto-blog-prompt.md'), 'utf8').replaceAll('{{TODAY}}', date)
+  const prompt = fs.readFileSync(path.join(ROOT, 'scripts', 'auto-blog-prompt.md'), 'utf8').replaceAll('{{DATE}}', date)
   const tools = 'WebSearch,WebFetch,Read,Glob,Grep,Write,Edit' // no Bash: this script does all git and npm work
   const r = spawnSync('claude', ['-p', '--allowedTools', tools, '--disable-slash-commands'], {
     ...sh,
@@ -93,15 +101,18 @@ function run() {
   const status = git('status', '--porcelain')
   const file = status.match(/^\?\? (content\/blog\/[a-z0-9-]+\.mdx)$/)?.[1]
   if (!file) throw new Error(`expected exactly one new post and no other changes, found:\n${status || '(nothing)'}`)
+  const reject = (why) => {
+    fs.renameSync(path.join(ROOT, file), path.join(STATE, `failed-${path.basename(file)}`))
+    throw new Error(`${why}; post moved to .auto-blog/`)
+  }
+  const data = matter(fs.readFileSync(path.join(ROOT, file), 'utf8')).data
+  if (dateOf(data) !== date) reject(`post is dated ${dateOf(data)}, expected ${date}`)
   for (const cmd of ['npm test', 'npm run build']) {
     const c = spawnSync(cmd, { ...sh, shell: true })
-    if (c.status !== 0) {
-      fs.renameSync(path.join(ROOT, file), path.join(STATE, `failed-${path.basename(file)}`))
-      throw new Error(`${cmd} failed, post moved to .auto-blog/:\n${(c.stdout + c.stderr).slice(-3000)}`)
-    }
+    if (c.status !== 0) reject(`${cmd} failed:\n${(c.stdout + c.stderr).slice(-3000)}`)
   }
 
-  const { title } = matter(fs.readFileSync(path.join(ROOT, file), 'utf8')).data
+  const { title } = data
   git('add', file)
   git(
     'commit',
@@ -112,8 +123,7 @@ function run() {
     throw new Error('other commits landed on main during the run; post committed but not pushed')
   git('push', 'origin', 'main')
   log(`published ${file}`)
-  // the week's two were already out, so this post paid off one owed post
-  if (!isDue(dates, date)) fs.writeFileSync(OWED, String(owed() - 1))
+  if (date !== now) fs.writeFileSync(OWED, owedDates().filter((d) => d !== date).join('\n'))
 }
 
 if (path.resolve(process.argv[1] ?? '') === SELF) {
